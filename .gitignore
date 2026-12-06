@@ -1,0 +1,12 @@
+# datasets (downloaded, rejected by the cleaner, and transformed)
+raw_dataset/
+raw_dataset_rejected/
+transformed_dataset/
+
+# model checkpoints
+checkpoints/
+checkpoints_classification/
+*.pth
+
+# python cache
+__pycache__/
