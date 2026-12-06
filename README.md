@@ -7,7 +7,7 @@ Current training has been halted at 90 epochs with an L1 loss of ~0.07
 ![Alt text](90_epoch_progress.png)
 
 
-Prior to the use of the downloaded images, the images were all resized to 256x256 images. The transformation is performed by the 'data_transformer.py' file. On top of resizing, the 'data_transformer.py' file performs rotational data augmentation. (View Regularization section)
+Prior to the use of the downloaded images, the images were all resized to 256x256 images. The transformation is performed by the 'data_transformer.py' file.
 
 Training is performed on 256x256 images, as such, it is expected that the model would perform best on images with size 256x256.
 
@@ -25,7 +25,7 @@ Training is performed on 256x256 images, as such, it is expected that the model 
 ## Regularization
     - L2 regularization (which encourages smaller weight values by penalizing large weights). Although it wasn't used in the provided model.
     - The use of batches technically results in regularization since the update step is performed based on the average loss across a subset of the dataset - introducing noise.
-    - Data Augmentation 1: Rotation was included in the data preprocessing. The Augmented data was used as part of the training data.
+    - Rotation augmentation was removed: it created black corners and upside down scenes (sky at the bottom), which taught the model wrong colour placement.
     - TODO Data Augmentation 2: Multi Scale data augmentation to train the model to intake images of different sizes.
 
 ## Optimizer
@@ -52,4 +52,4 @@ Training is performed on 256x256 images, as such, it is expected that the model 
     - The use of data loader allows to use batches with random data samples for training efficiently.
     - Some of the data was manually filtered based on the "appropriateness" of the images for the training of the model.
     - Transformed training dataset has been included and produced by 'data_transformer.py'
-    - Currently includes roughly 5000 resized and augmented training images
+    - Currently includes roughly 2800 resized training images

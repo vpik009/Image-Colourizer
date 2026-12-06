@@ -1,61 +1,55 @@
 import torch
+import torch.nn.functional as F
 from Model_CNN import Model_CNN
-from torchvision import transforms
+from colour_classes import rgb_to_lab, lab_to_rgb, class_scores_to_ab, NUM_COLOURS
 import matplotlib.pyplot as plt
 from PIL import Image
-import os
+from pathlib import Path
+import sys
 
-CHECKPOINT_DIR = "checkpoints"
-os.makedirs(CHECKPOINT_DIR, exist_ok=True)  # make checkpoint dir if doesnt already exist
-to_grayscale = transforms.Compose([ # Convert to grayscale for training data
-    transforms.Grayscale(num_output_channels=1),
-    transforms.ToTensor()
-])
-to_pils = transforms.ToPILImage()
-to_tensor = transforms.ToTensor()
+CHECKPOINT_DIR = "checkpoints_classification"
 
 if __name__ == "__main__":
-    # load train and test data
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # I only have cpu
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(device)
-    loss_fn = torch.nn.MSELoss()
 
-    model = Model_CNN(loss_fn, device)  # Initialize without optimizer
+    # the loss isn't used for testing, but the model stores it (with the colour weights) in the checkpoint,
+    # so it has to exist or loading fails. The real weights get loaded from the checkpoint anyway
+    loss_fn = torch.nn.CrossEntropyLoss(weight=torch.ones(NUM_COLOURS))
+    model = Model_CNN(loss_fn, device, num_colours=NUM_COLOURS)
     model.to(device)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.0005)
-    model.optim = optimizer  # Attach optimizer to model
-
-    # load existing model
-    start_epoch = 0
-    start_batch = 0
-    checkpoint_file = "model_epoch_90.pth"
-    checkpoint_path = os.path.join(CHECKPOINT_DIR, checkpoint_file)
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    # Load model and optimizer states
+    # load the latest checkpoint
+    checkpoints = sorted(Path(CHECKPOINT_DIR).glob("model_epoch_*.pth"), key=lambda p: int(p.stem.split("_")[-1]))
+    checkpoint = torch.load(checkpoints[-1], map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
-    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-    # Get the epoch and batch number to continue training
-    start_batch = checkpoint.get("batch", 0)
-    start_epoch = checkpoint["epoch"]
-    print(f"Loaded model from epoch {checkpoint['epoch']}, batch {checkpoint.get('batch', 0)}")
+    model.eval()
+    print(f"Loaded model from {checkpoints[-1]}")
 
-    # d = '/home/vladislav/Documents/Image-Colourizer/transformed_dataset/resized/animals/Image_22.jpg'
-    # p = '/home/vladislav/Documents/Image-Colourizer/transformed_dataset/resized/people/Image_24.jpg'
-    # f = '/home/vladislav/Documents/Image-Colourizer/transformed_dataset/resized_rotated/food/Image_17.jpg'
-    t_1 = "test_image1.jpg"
-    t_1_small = "test_image1_small.jpg"
-    t_2 = "test_image2.jpg"
-    t_2_small = "test_image2_small.jpg"
-    t_4 = "test_image3.jpg"
-    image = Image.open(t_1_small)
-    image = to_grayscale(image).unsqueeze(0)
-    image = image.to(device)  # allow for GPU processing
-    output = model.forward(image)
+    # image to colourize can be passed as argument: python model_test.py my_image.jpg
+    image_path = sys.argv[1] if len(sys.argv) > 1 else "test_image3.jpg"
+    image = Image.open(image_path).convert("RGB")
+    # width and height have to be divisible by 16 (the model halves the image 4 times)
+    image = image.crop((0, 0, image.width // 16 * 16, image.height // 16 * 16))
 
-    # Display the image
-    output_image = output.squeeze(0).cpu().detach()  # Remove batch dim & move to CPU
-    output_image = to_pils(output_image)
-    plt.imshow(output_image)
-    plt.axis("off")  # Hide axes
+    lab = rgb_to_lab(image).to(device)
+    brightness = lab[:1]  # L channel, this is all the model gets to see
+
+    with torch.no_grad():
+        scores = model((brightness / 100).unsqueeze(0))
+        ab = class_scores_to_ab(scores)
+        # the colours come out at 1/4 size, scale them back up to the full image
+        ab = F.interpolate(ab, size=brightness.shape[1:], mode="bilinear", align_corners=False)
+
+    # put the original brightness and the predicted colours together
+    output_image = lab_to_rgb(torch.cat([brightness, ab[0]]))
+
+    # show grayscale input next to the colourized output
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+    axes[0].imshow(brightness[0].cpu(), cmap="gray")
+    axes[0].set_title("input")
+    axes[1].imshow(output_image)
+    axes[1].set_title("colourized")
+    for ax in axes:
+        ax.axis("off")
     plt.show()

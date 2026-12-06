@@ -1,105 +1,129 @@
 import torch
+import torch.nn.functional as F
 from Model_CNN import Model_CNN
+from colour_classes import rgb_to_lab, ab_to_class, count_colour_weights, NUM_COLOURS
 from torchvision import transforms
 from torchvision.datasets import ImageFolder
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
+from pathlib import Path
 import os
 
-MODEL_PATH = "model.pth"  # latest model path
-CHECKPOINT_DIR = "checkpoints"
+# new folder, the old checkpoints (RGB output) don't fit the classification model
+CHECKPOINT_DIR = "checkpoints_classification"
 os.makedirs(CHECKPOINT_DIR, exist_ok=True)  # make checkpoint dir if doesnt already exist
 
-to_grayscale = transforms.Compose([ # Convert to grayscale for training data
-    transforms.Grayscale(num_output_channels=1),
-    transforms.ToTensor()
-])
-to_pils = transforms.ToPILImage()
-to_tensor = transforms.ToTensor()
+VALIDATION_SHARE = 0.1  # 10% of the images are only used to check the model, never to train it
+BATCH_SIZE = 16  # 30 doesn't fit in the 8GB of GPU memory with the bigger model
+
+
+def prepare_batch(lab_images, device):
+    lab_images = lab_images.to(device)
+    # input: only the brightness (L), scaled from [0, 100] to [0, 1]
+    inputs = lab_images[:, :1] / 100
+    # target: the colour class of every pixel, at 1/4 size to match the model output
+    ab_small = F.avg_pool2d(lab_images[:, 1:], 4)
+    targets = ab_to_class(ab_small)
+    return inputs, targets
+
 
 if __name__ == "__main__":
-    
-    # load train and test data
-    dataset = ImageFolder(root="transformed_dataset", transform=transforms.ToTensor()) 
 
-    data_loader = DataLoader(dataset, batch_size=30, shuffle=True)  # DataLoader makes it easier to deal with batches.
-    data_iter = iter(data_loader)
-    images_label, _ = next(data_iter)  # Unpack images and labels
+    # every time an image is loaded we cut a random 256x256 square out of it and flip it half of the time,
+    # so the model sees a slightly different version of each image every epoch.
+    # at the end the image is converted to Lab (L = brightness, a/b = colour)
+    train_transform = transforms.Compose([
+        transforms.RandomCrop(256),
+        transforms.RandomHorizontalFlip(),
+        rgb_to_lab
+    ])
+    # validation images always get the same crop (the middle) and no flip, so the validation loss
+    # of different epochs can be compared fairly
+    validation_transform = transforms.Compose([
+        transforms.CenterCrop(256),
+        rgb_to_lab
+    ])
+    train_images = ImageFolder(root="transformed_dataset", transform=train_transform)
+    validation_images = ImageFolder(root="transformed_dataset", transform=validation_transform)
 
-    images_train = torch.stack([to_grayscale(to_pils(img)) for img in images_label])  # transform to grayscale for training
+    # split the images into train and validation. The fixed seed makes sure it's the same split
+    # every time, otherwise after loading a checkpoint the model would get validated on images it trained on
+    shuffled = torch.randperm(len(train_images), generator=torch.Generator().manual_seed(42)).tolist()
+    num_validation = int(len(shuffled) * VALIDATION_SHARE)
+    train_dataset = Subset(train_images, shuffled[num_validation:])
+    validation_dataset = Subset(validation_images, shuffled[:num_validation])
+    print(f"Train images: {len(train_dataset)}, validation images: {len(validation_dataset)}")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # I only have cpu
+    data_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=4)  # DataLoader makes it easier to deal with batches.
+    validation_loader = DataLoader(validation_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=4)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(device)
-    loss_fn =  torch.nn.L1Loss() # torch.nn.MSELoss()
 
-    model = Model_CNN(loss_fn, device)  # Initialize without optimizer
+    # how much each colour class counts in the loss (rare colours count more), counted from the training images
+    print(f"Number of colour classes: {NUM_COLOURS}")
+    print("Counting colours in the training images...")
+    colour_weights = count_colour_weights("transformed_dataset")
+    loss_fn = torch.nn.CrossEntropyLoss(weight=colour_weights.to(device))
+
+    model = Model_CNN(loss_fn, device, num_colours=NUM_COLOURS)
     model.to(device)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=0.0005)
     model.optim = optimizer  # Attach optimizer to model
 
-    # load existing model (if any)
+    # load the latest checkpoint (if any)
     start_epoch = 0
-    start_batch = 0
-    try:
-        checkpoint_file = "model_epoch_90.pth"
-        checkpoint_path = os.path.join(CHECKPOINT_DIR, checkpoint_file)
-        checkpoint = torch.load(checkpoint_path, map_location=device)
-        # Load model and optimizer states
+    checkpoints = sorted(Path(CHECKPOINT_DIR).glob("model_epoch_*.pth"), key=lambda p: int(p.stem.split("_")[-1]))
+    if checkpoints:
+        checkpoint = torch.load(checkpoints[-1], map_location=device)
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        # Get the epoch and batch number to continue training
-        start_batch = checkpoint.get("batch", 0)
         start_epoch = checkpoint["epoch"]
-        print(f"Loaded model from epoch {checkpoint['epoch']}, batch {checkpoint.get('batch', 0)}")
-        # for name, param in model.named_parameters():
-        #   print(f"{name}:\n{param.data}\n")
-    except FileNotFoundError:
+        print(f"Loaded model from {checkpoints[-1]}")
+    else:
         print("No checkpoint found, starting from scratch")
-
 
     # train the model
     print(f"Number of batches: {len(data_loader)}")
     epochs = 300
-    model.train()
     print("\nTraining the model...")
     for i in range(start_epoch, epochs):
         print(f"Epoch {i}")
+        model.train()
         total_loss = 0
         processed_batches = 0
-        for batch_idx, (targets, _) in enumerate(data_loader):  # targets = colored images
-
-            if batch_idx < start_batch:  # Skip processed batches if loading from checkpoint
-                continue
-
-            inputs = torch.stack([to_grayscale(to_pils(img)) for img in targets])  # get out train data
-            inputs, targets = inputs.to(model.device), targets.to(model.device)
+        for batch_idx, (lab_images, _) in enumerate(data_loader):
+            inputs, targets = prepare_batch(lab_images, device)
             output = model(inputs)
             model.optim.zero_grad()
             loss = model.regularization_loss(output, targets, lambda_l2=0)  # calculate loss with regularization
-            print(f"Batch {batch_idx} - Loss: {loss.item():.6f}")  # Print loss
+            # print(f"Batch {batch_idx} - Loss: {loss.item():.6f}")
             loss.backward()
             model.optim.step()
 
             processed_batches += 1
             total_loss += loss.item()
 
-            # save the model every x batches
-            # if (batch_idx + 1) % 50 == 0:
-            #     batch_save_path = os.path.join(CHECKPOINT_DIR, f"model_epoch_{i}_batch_{batch_idx}.pth")
-            #     torch.save({
-            #         "epoch": i,
-            #         "batch": batch_idx + 1,  # start from next batch
-            #         "model_state_dict": model.state_dict(),
-            #         "optimizer_state_dict": optimizer.state_dict(),
-            #     }, batch_save_path)
-            #     print(f"Saved batch checkpoint: {batch_save_path}")
-        print(f"average loss per epoch num {i}:", total_loss/processed_batches)
-        start_batch = 0  # Reset batch index after first epoch
+        train_loss = total_loss / processed_batches
+
+        # check the model on the validation images (no learning here, just measuring)
+        model.eval()
+        validation_total = 0
+        with torch.no_grad():
+            for lab_images, _ in validation_loader:
+                inputs, targets = prepare_batch(lab_images, device)
+                validation_total += model.loss(model(inputs), targets).item()
+        validation_loss = validation_total / len(validation_loader)
+
+        # if train loss keeps going down but validation loss goes up, the model is memorising the train images
+        print(f"epoch {i} - train loss: {train_loss:.4f}, validation loss: {validation_loss:.4f}")
         # save the model every epoch
         epoch_save_path = os.path.join(CHECKPOINT_DIR, f"model_epoch_{i}.pth")
         torch.save({
             "epoch": i + 1,  # save next epoch to start from
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
+            "train_loss": train_loss,
+            "validation_loss": validation_loss,
         }, epoch_save_path)
         print(f"Saved epoch checkpoint: {epoch_save_path}")
